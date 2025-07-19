@@ -8,10 +8,14 @@
 (define-constant ERR_SESSION_NOT_FOUND (err u106))
 (define-constant ERR_SESSION_EXPIRED (err u107))
 (define-constant ERR_INSUFFICIENT_DEPOSIT (err u108))
+(define-constant ERR_USAGE_ALREADY_REPORTED (err u109))
+(define-constant ERR_INVALID_USAGE_DATA (err u110))
+(define-constant ERR_ANALYTICS_NOT_FOUND (err u111))
 
 (define-data-var total-providers uint u0)
 (define-data-var total-sessions uint u0)
 (define-data-var platform-fee-rate uint u250)
+(define-data-var total-data-transferred uint u0)
 
 (define-map providers
   { provider: principal }
@@ -53,6 +57,59 @@
 (define-map provider-earnings
   { provider: principal }
   { pending-earnings: uint }
+)
+
+(define-map session-usage-data
+  { session-id: uint }
+  {
+    actual-data-used-mb: uint,
+    data-efficiency-score: uint,
+    reported-at: uint,
+    reported-by: principal
+  }
+)
+
+(define-map provider-analytics
+  { provider: principal }
+  {
+    total-data-delivered-mb: uint,
+    total-sessions-completed: uint,
+    average-efficiency-score: uint,
+    uptime-percentage: uint,
+    last-activity-block: uint
+  }
+)
+
+(define-map user-analytics
+  { user: principal }
+  {
+    total-data-consumed-mb: uint,
+    total-sessions-used: uint,
+    average-session-cost: uint,
+    preferred-providers: (list 10 principal),
+    last-session-block: uint
+  }
+)
+
+(define-map daily-platform-stats
+  { date-key: uint }
+  {
+    daily-sessions: uint,
+    daily-data-mb: uint,
+    daily-revenue: uint,
+    active-providers: uint,
+    active-users: uint
+  }
+)
+
+(define-map bandwidth-quality-metrics
+  { session-id: uint }
+  {
+    latency-ms: uint,
+    packet-loss-rate: uint,
+    connection-stability: uint,
+    quality-score: uint
+  }
 )
 
 (define-public (register-provider (name (string-ascii 50)) (bandwidth-rate uint))
@@ -263,5 +320,231 @@
   (match (map-get? bandwidth-sessions { session-id: session-id })
     session (and (get active session) (> (get end-block session) stacks-block-height))
     false
+  )
+)
+
+(define-public (report-data-usage (session-id uint) (actual-data-used-mb uint) (latency-ms uint) (packet-loss-rate uint))
+  (let (
+    (session (unwrap! (map-get? bandwidth-sessions { session-id: session-id }) ERR_SESSION_NOT_FOUND))
+    (provider (get provider session))
+    (user (get user session))
+    (bandwidth-gb (get bandwidth-gb session))
+    (bandwidth-mb (* bandwidth-gb u1024))
+    (efficiency-score (if (> actual-data-used-mb bandwidth-mb) u0 (/ (* (- bandwidth-mb actual-data-used-mb) u100) bandwidth-mb)))
+    (quality-score (calculate-quality-score latency-ms packet-loss-rate))
+    (date-key (/ stacks-block-height u144))
+  )
+    (asserts! (is-eq tx-sender provider) ERR_UNAUTHORIZED)
+    (asserts! (is-none (map-get? session-usage-data { session-id: session-id })) ERR_USAGE_ALREADY_REPORTED)
+    (asserts! (> actual-data-used-mb u0) ERR_INVALID_USAGE_DATA)
+    (asserts! (get paid session) ERR_SESSION_NOT_FOUND)
+    
+    (map-set session-usage-data
+      { session-id: session-id }
+      {
+        actual-data-used-mb: actual-data-used-mb,
+        data-efficiency-score: efficiency-score,
+        reported-at: stacks-block-height,
+        reported-by: provider
+      }
+    )
+    
+    (map-set bandwidth-quality-metrics
+      { session-id: session-id }
+      {
+        latency-ms: latency-ms,
+        packet-loss-rate: packet-loss-rate,
+        connection-stability: (calculate-stability-score latency-ms packet-loss-rate),
+        quality-score: quality-score
+      }
+    )
+    
+    (unwrap-panic (update-provider-analytics provider actual-data-used-mb efficiency-score))
+    (unwrap-panic (update-user-analytics user actual-data-used-mb (get total-cost session) provider))
+    (unwrap-panic (update-daily-stats date-key actual-data-used-mb (get total-cost session)))
+    (var-set total-data-transferred (+ (var-get total-data-transferred) actual-data-used-mb))
+    
+    (ok true)
+  )
+)
+
+(define-private (calculate-quality-score (latency-ms uint) (packet-loss-rate uint))
+  (let (
+    (latency-score (if (< latency-ms u50) u100 (if (< latency-ms u100) u75 (if (< latency-ms u200) u50 u25))))
+    (loss-score (if (< packet-loss-rate u1) u100 (if (< packet-loss-rate u3) u75 (if (< packet-loss-rate u5) u50 u25))))
+  )
+    (/ (+ latency-score loss-score) u2)
+  )
+)
+
+(define-private (calculate-stability-score (latency-ms uint) (packet-loss-rate uint))
+  (let (
+    (stability-base u100)
+    (latency-penalty (if (> latency-ms u100) (if (< (/ latency-ms u10) u30) (/ latency-ms u10) u30) u0))
+    (loss-penalty (* packet-loss-rate u5))
+  )
+    (if (> (+ latency-penalty loss-penalty) stability-base) 
+      u0 
+      (- stability-base (+ latency-penalty loss-penalty))
+    )
+  )
+)
+
+(define-private (update-provider-analytics (provider principal) (data-delivered-mb uint) (efficiency-score uint))
+  (let (
+    (current-analytics (map-get? provider-analytics { provider: provider }))
+    (total-data (+ (default-to u0 (get total-data-delivered-mb current-analytics)) data-delivered-mb))
+    (total-sessions-completed (+ (default-to u0 (get total-sessions-completed current-analytics)) u1))
+    (current-avg-efficiency (default-to u0 (get average-efficiency-score current-analytics)))
+    (new-avg-efficiency (/ (+ (* current-avg-efficiency (- total-sessions-completed u1)) efficiency-score) total-sessions-completed))
+  )
+    (map-set provider-analytics
+      { provider: provider }
+      {
+        total-data-delivered-mb: total-data,
+        total-sessions-completed: total-sessions-completed,
+        average-efficiency-score: new-avg-efficiency,
+        uptime-percentage: (calculate-uptime-percentage provider),
+        last-activity-block: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (update-user-analytics (user principal) (data-consumed-mb uint) (session-cost uint) (provider principal))
+  (let (
+    (current-analytics (map-get? user-analytics { user: user }))
+    (total-data (+ (default-to u0 (get total-data-consumed-mb current-analytics)) data-consumed-mb))
+    (total-user-sessions (+ (default-to u0 (get total-sessions-used current-analytics)) u1))
+    (current-total-cost (* (default-to u0 (get average-session-cost current-analytics)) (- total-user-sessions u1)))
+    (new-avg-cost (/ (+ current-total-cost session-cost) total-user-sessions))
+    (current-providers (default-to (list) (get preferred-providers current-analytics)))
+    (updated-providers (add-to-preferred-providers current-providers provider))
+  )
+    (map-set user-analytics
+      { user: user }
+      {
+        total-data-consumed-mb: total-data,
+        total-sessions-used: total-user-sessions,
+        average-session-cost: new-avg-cost,
+        preferred-providers: updated-providers,
+        last-session-block: stacks-block-height
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (add-to-preferred-providers (current-list (list 10 principal)) (provider principal))
+  (if (is-some (index-of current-list provider))
+    current-list
+    (match (as-max-len? (append current-list provider) u10)
+      updated-list updated-list
+      current-list
+    )
+  )
+)
+
+(define-private (update-daily-stats (date-key uint) (data-mb uint) (revenue uint))
+  (let (
+    (current-stats (map-get? daily-platform-stats { date-key: date-key }))
+    (daily-sessions (+ (default-to u0 (get daily-sessions current-stats)) u1))
+    (daily-data (+ (default-to u0 (get daily-data-mb current-stats)) data-mb))
+    (daily-rev (+ (default-to u0 (get daily-revenue current-stats)) revenue))
+  )
+    (map-set daily-platform-stats
+      { date-key: date-key }
+      {
+        daily-sessions: daily-sessions,
+        daily-data-mb: daily-data,
+        daily-revenue: daily-rev,
+        active-providers: (count-active-providers),
+        active-users: (count-active-users date-key)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (calculate-uptime-percentage (provider principal))
+  (let (
+    (provider-info (map-get? providers { provider: provider }))
+    (registration-block (default-to stacks-block-height (get registered-at provider-info)))
+    (blocks-since-registration (- stacks-block-height registration-block))
+    (analytics (map-get? provider-analytics { provider: provider }))
+    (last-activity (default-to stacks-block-height (get last-activity-block analytics)))
+    (blocks-inactive (- stacks-block-height last-activity))
+  )
+    (if (<= blocks-since-registration u0)
+      u100
+      (/ (* (- blocks-since-registration blocks-inactive) u100) blocks-since-registration)
+    )
+  )
+)
+
+(define-private (count-active-providers)
+  (var-get total-providers)
+)
+
+(define-private (count-active-users (date-key uint))
+  (var-get total-sessions)
+)
+
+(define-read-only (get-session-usage-data (session-id uint))
+  (map-get? session-usage-data { session-id: session-id })
+)
+
+(define-read-only (get-provider-analytics (provider principal))
+  (map-get? provider-analytics { provider: provider })
+)
+
+(define-read-only (get-user-analytics (user principal))
+  (map-get? user-analytics { user: user })
+)
+
+(define-read-only (get-daily-platform-stats (date-key uint))
+  (map-get? daily-platform-stats { date-key: date-key })
+)
+
+(define-read-only (get-bandwidth-quality-metrics (session-id uint))
+  (map-get? bandwidth-quality-metrics { session-id: session-id })
+)
+
+(define-read-only (get-total-data-transferred)
+  (var-get total-data-transferred)
+)
+
+(define-read-only (get-provider-efficiency-score (provider principal))
+  (default-to u0 (get average-efficiency-score (map-get? provider-analytics { provider: provider })))
+)
+
+(define-read-only (get-user-usage-stats (user principal))
+  (let (
+    (analytics (map-get? user-analytics { user: user }))
+    (total-data (default-to u0 (get total-data-consumed-mb analytics)))
+    (user-total-sessions (default-to u0 (get total-sessions-used analytics)))
+    (avg-cost (default-to u0 (get average-session-cost analytics)))
+  )
+    {
+      total-data-mb: total-data,
+      total-sessions: user-total-sessions,
+      average-cost-per-session: avg-cost,
+      data-per-session: (if (> user-total-sessions u0) (/ total-data user-total-sessions) u0)
+    }
+  )
+)
+
+(define-read-only (get-platform-efficiency-overview)
+  (let (
+    (total-data (var-get total-data-transferred))
+    (platform-total-sessions (var-get total-sessions))
+  )
+    {
+      total-data-transferred-mb: total-data,
+      total-sessions: platform-total-sessions,
+      average-data-per-session: (if (> platform-total-sessions u0) (/ total-data platform-total-sessions) u0),
+      total-providers: (var-get total-providers)
+    }
   )
 )
