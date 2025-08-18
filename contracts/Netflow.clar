@@ -11,11 +11,19 @@
 (define-constant ERR_USAGE_ALREADY_REPORTED (err u109))
 (define-constant ERR_INVALID_USAGE_DATA (err u110))
 (define-constant ERR_ANALYTICS_NOT_FOUND (err u111))
+(define-constant ERR_SUBSCRIPTION_NOT_FOUND (err u112))
+(define-constant ERR_SUBSCRIPTION_ALREADY_EXISTS (err u113))
+(define-constant ERR_SUBSCRIPTION_INACTIVE (err u114))
+(define-constant ERR_INSUFFICIENT_SUBSCRIPTION_BALANCE (err u115))
+(define-constant ERR_INVALID_SUBSCRIPTION_TIER (err u116))
+(define-constant ERR_SUBSCRIPTION_EXPIRED (err u117))
 
 (define-data-var total-providers uint u0)
 (define-data-var total-sessions uint u0)
 (define-data-var platform-fee-rate uint u250)
 (define-data-var total-data-transferred uint u0)
+(define-data-var total-subscriptions uint u0)
+(define-data-var next-subscription-id uint u1)
 
 (define-map providers
   { provider: principal }
@@ -110,6 +118,321 @@
     connection-stability: uint,
     quality-score: uint
   }
+)
+
+(define-map subscription-tiers
+  { tier-id: uint }
+  {
+    name: (string-ascii 30),
+    monthly-gb: uint,
+    cost-per-month: uint,
+    priority-level: uint,
+    auto-scaling: bool
+  }
+)
+
+(define-map bandwidth-subscriptions
+  { subscription-id: uint }
+  {
+    user: principal,
+    provider: principal,
+    tier-id: uint,
+    monthly-cost: uint,
+    gb-allowance: uint,
+    gb-used: uint,
+    created-at: uint,
+    last-renewal: uint,
+    next-renewal: uint,
+    auto-renew: bool,
+    active: bool,
+    paused: bool
+  }
+)
+
+(define-map user-subscriptions
+  { user: principal }
+  { subscription-ids: (list 20 uint) }
+)
+
+(define-map subscription-usage-history
+  { subscription-id: uint, month-key: uint }
+  {
+    gb-used: uint,
+    overage-gb: uint,
+    overage-cost: uint,
+    session-count: uint,
+    average-quality: uint
+  }
+)
+
+(define-map subscription-payments
+  { subscription-id: uint, payment-cycle: uint }
+  {
+    amount-paid: uint,
+    payment-date: uint,
+    gb-purchased: uint,
+    provider-earnings: uint,
+    platform-fee: uint
+  }
+)
+
+(define-public (create-subscription-tier (name (string-ascii 30)) (monthly-gb uint) (cost-per-month uint) (priority-level uint) (auto-scaling bool))
+  (let ((tier-id (+ (var-get total-subscriptions) u1)))
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> monthly-gb u0) ERR_INVALID_AMOUNT)
+    (asserts! (> cost-per-month u0) ERR_INVALID_AMOUNT)
+    (asserts! (<= priority-level u5) ERR_INVALID_SUBSCRIPTION_TIER)
+    
+    (map-set subscription-tiers
+      { tier-id: tier-id }
+      {
+        name: name,
+        monthly-gb: monthly-gb,
+        cost-per-month: cost-per-month,
+        priority-level: priority-level,
+        auto-scaling: auto-scaling
+      }
+    )
+    
+    (ok tier-id)
+  )
+)
+
+(define-public (subscribe-to-bandwidth (provider principal) (tier-id uint) (auto-renew bool))
+  (let (
+    (user tx-sender)
+    (subscription-id (var-get next-subscription-id))
+    (tier-info (unwrap! (map-get? subscription-tiers { tier-id: tier-id }) ERR_INVALID_SUBSCRIPTION_TIER))
+    (provider-info (unwrap! (map-get? providers { provider: provider }) ERR_PROVIDER_NOT_FOUND))
+    (monthly-cost (get cost-per-month tier-info))
+    (monthly-gb (get monthly-gb tier-info))
+    (user-balance (default-to u0 (get balance (map-get? user-balances { user: user }))))
+    (current-block stacks-block-height)
+    (blocks-per-month u4320)
+    (next-renewal-block (+ current-block blocks-per-month))
+  )
+    (asserts! (get active provider-info) ERR_PROVIDER_NOT_FOUND)
+    (asserts! (>= user-balance monthly-cost) ERR_INSUFFICIENT_SUBSCRIPTION_BALANCE)
+    
+    (map-set user-balances
+      { user: user }
+      { balance: (- user-balance monthly-cost) }
+    )
+    
+    (map-set bandwidth-subscriptions
+      { subscription-id: subscription-id }
+      {
+        user: user,
+        provider: provider,
+        tier-id: tier-id,
+        monthly-cost: monthly-cost,
+        gb-allowance: monthly-gb,
+        gb-used: u0,
+        created-at: current-block,
+        last-renewal: current-block,
+        next-renewal: next-renewal-block,
+        auto-renew: auto-renew,
+        active: true,
+        paused: false
+      }
+    )
+    
+    (let ((current-subscriptions (default-to (list) (get subscription-ids (map-get? user-subscriptions { user: user })))))
+      (map-set user-subscriptions
+        { user: user }
+        { subscription-ids: (unwrap! (as-max-len? (append current-subscriptions subscription-id) u20) ERR_INVALID_AMOUNT) }
+      )
+    )
+    
+    (let ((platform-fee (/ (* monthly-cost (var-get platform-fee-rate)) u10000))
+          (provider-payment (- monthly-cost platform-fee)))
+      (let ((current-earnings (default-to u0 (get pending-earnings (map-get? provider-earnings { provider: provider })))))
+        (map-set provider-earnings
+          { provider: provider }
+          { pending-earnings: (+ current-earnings provider-payment) }
+        )
+      )
+      
+      (map-set subscription-payments
+        { subscription-id: subscription-id, payment-cycle: u1 }
+        {
+          amount-paid: monthly-cost,
+          payment-date: current-block,
+          gb-purchased: monthly-gb,
+          provider-earnings: provider-payment,
+          platform-fee: platform-fee
+        }
+      )
+    )
+    
+    (var-set next-subscription-id (+ subscription-id u1))
+    (var-set total-subscriptions (+ (var-get total-subscriptions) u1))
+    (ok subscription-id)
+  )
+)
+
+(define-public (renew-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? bandwidth-subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (user (get user subscription))
+    (provider (get provider subscription))
+    (monthly-cost (get monthly-cost subscription))
+    (monthly-gb (get gb-allowance subscription))
+    (user-balance (default-to u0 (get balance (map-get? user-balances { user: user }))))
+    (current-block stacks-block-height)
+    (blocks-per-month u4320)
+    (next-renewal-block (+ current-block blocks-per-month))
+    (current-cycle u1)
+    (next-cycle (+ current-cycle u1))
+  )
+    (asserts! (get active subscription) ERR_SUBSCRIPTION_INACTIVE)
+    (asserts! (not (get paused subscription)) ERR_SUBSCRIPTION_INACTIVE)
+    (asserts! (>= current-block (get next-renewal subscription)) ERR_SUBSCRIPTION_EXPIRED)
+    (asserts! (>= user-balance monthly-cost) ERR_INSUFFICIENT_SUBSCRIPTION_BALANCE)
+    
+    (map-set user-balances
+      { user: user }
+      { balance: (- user-balance monthly-cost) }
+    )
+    
+    (map-set bandwidth-subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription {
+        gb-used: u0,
+        last-renewal: current-block,
+        next-renewal: next-renewal-block
+      })
+    )
+    
+    (let ((platform-fee (/ (* monthly-cost (var-get platform-fee-rate)) u10000))
+          (provider-payment (- monthly-cost platform-fee)))
+      (let ((current-earnings (default-to u0 (get pending-earnings (map-get? provider-earnings { provider: provider })))))
+        (map-set provider-earnings
+          { provider: provider }
+          { pending-earnings: (+ current-earnings provider-payment) }
+        )
+      )
+      
+      (map-set subscription-payments
+        { subscription-id: subscription-id, payment-cycle: next-cycle }
+        {
+          amount-paid: monthly-cost,
+          payment-date: current-block,
+          gb-purchased: monthly-gb,
+          provider-earnings: provider-payment,
+          platform-fee: platform-fee
+        }
+      )
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (use-subscription-bandwidth (subscription-id uint) (gb-used uint))
+  (let (
+    (subscription (unwrap! (map-get? bandwidth-subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (user (get user subscription))
+    (current-usage (get gb-used subscription))
+    (allowance (get gb-allowance subscription))
+    (new-usage (+ current-usage gb-used))
+  )
+    (asserts! (is-eq tx-sender user) ERR_UNAUTHORIZED)
+    (asserts! (get active subscription) ERR_SUBSCRIPTION_INACTIVE)
+    (asserts! (not (get paused subscription)) ERR_SUBSCRIPTION_INACTIVE)
+    (asserts! (> gb-used u0) ERR_INVALID_AMOUNT)
+    
+    (if (<= new-usage allowance)
+      (begin
+        (map-set bandwidth-subscriptions
+          { subscription-id: subscription-id }
+          (merge subscription { gb-used: new-usage })
+        )
+        (ok true)
+      )
+      (let (
+        (overage-gb (- new-usage allowance))
+        (tier-info (unwrap! (map-get? subscription-tiers { tier-id: (get tier-id subscription) }) ERR_INVALID_SUBSCRIPTION_TIER))
+        (auto-scaling (get auto-scaling tier-info))
+      )
+        (if auto-scaling
+          (begin
+            (map-set bandwidth-subscriptions
+              { subscription-id: subscription-id }
+              (merge subscription { gb-used: new-usage })
+            )
+            (ok true)
+          )
+          ERR_INSUFFICIENT_SUBSCRIPTION_BALANCE
+        )
+      )
+    )
+  )
+)
+
+(define-public (pause-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? bandwidth-subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (user (get user subscription))
+  )
+    (asserts! (is-eq tx-sender user) ERR_UNAUTHORIZED)
+    (asserts! (get active subscription) ERR_SUBSCRIPTION_INACTIVE)
+    
+    (map-set bandwidth-subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription { paused: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (resume-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? bandwidth-subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (user (get user subscription))
+  )
+    (asserts! (is-eq tx-sender user) ERR_UNAUTHORIZED)
+    (asserts! (get active subscription) ERR_SUBSCRIPTION_INACTIVE)
+    (asserts! (get paused subscription) ERR_SUBSCRIPTION_INACTIVE)
+    
+    (map-set bandwidth-subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription { paused: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (cancel-subscription (subscription-id uint))
+  (let (
+    (subscription (unwrap! (map-get? bandwidth-subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (user (get user subscription))
+  )
+    (asserts! (is-eq tx-sender user) ERR_UNAUTHORIZED)
+    (asserts! (get active subscription) ERR_SUBSCRIPTION_INACTIVE)
+    
+    (map-set bandwidth-subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription { active: false, auto-renew: false })
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-subscription-auto-renew (subscription-id uint) (auto-renew bool))
+  (let (
+    (subscription (unwrap! (map-get? bandwidth-subscriptions { subscription-id: subscription-id }) ERR_SUBSCRIPTION_NOT_FOUND))
+    (user (get user subscription))
+  )
+    (asserts! (is-eq tx-sender user) ERR_UNAUTHORIZED)
+    (asserts! (get active subscription) ERR_SUBSCRIPTION_INACTIVE)
+    
+    (map-set bandwidth-subscriptions
+      { subscription-id: subscription-id }
+      (merge subscription { auto-renew: auto-renew })
+    )
+    (ok auto-renew)
+  )
 )
 
 (define-public (register-provider (name (string-ascii 50)) (bandwidth-rate uint))
@@ -548,3 +871,57 @@
     }
   )
 )
+
+(define-read-only (get-subscription-tier (tier-id uint))
+  (map-get? subscription-tiers { tier-id: tier-id })
+)
+
+(define-read-only (get-subscription-info (subscription-id uint))
+  (map-get? bandwidth-subscriptions { subscription-id: subscription-id })
+)
+
+(define-read-only (get-user-subscriptions (user principal))
+  (default-to (list) (get subscription-ids (map-get? user-subscriptions { user: user })))
+)
+
+(define-read-only (get-subscription-payment-history (subscription-id uint) (payment-cycle uint))
+  (map-get? subscription-payments { subscription-id: subscription-id, payment-cycle: payment-cycle })
+)
+
+(define-read-only (get-subscription-usage-history (subscription-id uint) (month-key uint))
+  (map-get? subscription-usage-history { subscription-id: subscription-id, month-key: month-key })
+)
+
+(define-read-only (get-total-subscriptions)
+  (var-get total-subscriptions)
+)
+
+(define-read-only (is-subscription-renewable (subscription-id uint))
+  (match (map-get? bandwidth-subscriptions { subscription-id: subscription-id })
+    subscription (and 
+      (get active subscription)
+      (not (get paused subscription))
+      (>= stacks-block-height (get next-renewal subscription))
+    )
+    false
+  )
+)
+
+(define-read-only (get-subscription-remaining-gb (subscription-id uint))
+  (match (map-get? bandwidth-subscriptions { subscription-id: subscription-id })
+    subscription (- (get gb-allowance subscription) (get gb-used subscription))
+    u0
+  )
+)
+
+(define-read-only (get-subscription-days-until-renewal (subscription-id uint))
+  (match (map-get? bandwidth-subscriptions { subscription-id: subscription-id })
+    subscription 
+    (let ((blocks-remaining (- (get next-renewal subscription) stacks-block-height)))
+      (if (> blocks-remaining u0) (/ blocks-remaining u144) u0)
+    )
+    u0
+  )
+)
+
+
