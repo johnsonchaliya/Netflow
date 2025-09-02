@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Netflow.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.Netflow-QoS]
+path = 'contracts/Netflow-QoS.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
